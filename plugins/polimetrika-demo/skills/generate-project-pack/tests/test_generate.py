@@ -8,14 +8,18 @@
 from __future__ import annotations
 
 import copy
+import csv
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import zipfile
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from itertools import pairwise
 from pathlib import Path
 
@@ -602,3 +606,195 @@ def test_input_meter_keeps_equipment_readings(zhbi_input, tmp_path: Path) -> Non
 def test_input_meter_spec_errors(meter, message: str, tmp_path: Path) -> None:
     with pytest.raises(gen.SpecError, match=message):
         _load(_with_input_meter(_raw("no-circuits.json"), meter), tmp_path)
+
+
+# --- Г-02: положительный выпуск и отдельная проверка детектора --------------------------------------
+
+
+ANOMALY_DAY = date(2030, 1, 7)
+
+
+def _output_case(*, areas: bool = False) -> dict:
+    shift = {"title": "08:00–16:00, пн–пт", "start_hour": 8, "end_hour": 16}
+    raw = {
+        "seed": 1,
+        "object": {"name": "Учебный цех", "company": "Учебное предприятие", "address": "Выдуманный адрес",
+                   "area_m2": 120, "timezone": "Europe/Moscow", "assortment": "Учебные детали", "shifts": shift},
+        "supply": {"supplier": "Учебная сеть", "contract_number": "SYN-1", "max_power_kw": 25,
+                   "tariff_rub_per_kwh": 6, "meter": "Меркурий 230"},
+        "product": {"title": "Учебные детали", "unit": "т", "daily_min": 8, "daily_max": 10},
+        "equipment": [{"key": "press", "name": "Учебный пресс", "rated_kw": 10, "profile": "process"}],
+        "period": {"end": "2030-01-31", "bill_months": 1, "telemetry_days": 31},
+    }
+    if areas:
+        raw["circuits"] = [{"key": "forming", "title": "Формование", "daily_min": 8, "daily_max": 10,
+                            "shifts": shift},
+                           {"key": "finishing", "title": "Доводка"}]
+        raw["equipment"][0]["circuit"] = "forming"
+        raw["equipment"].append({"key": "mill", "name": "Учебный станок", "rated_kw": 9,
+                                 "profile": "process", "circuit": "finishing"})
+    return raw
+
+
+def _declare_output_anomaly(raw: dict, *, circuit: str | None = None) -> dict:
+    entry = {"type": "output_without_consumption", "equipment": "press", "dates": [ANOMALY_DAY.isoformat()]}
+    if circuit:
+        entry["circuit"] = circuit
+    return {**raw, "anomalies": [entry]}
+
+
+def test_minimum_positive_output_uses_working_power(tmp_path: Path) -> None:
+    # ac: fix-demo-positive-output#AC-1
+    raw = _output_case()
+    sim = gen.simulate(_load(raw, tmp_path))
+    seen = set()
+    for hour, kw in zip(sim.hours, sim.units["press#1"], strict=True):
+        output = sim.production[hour.ts.date()]
+        assert (kw > 0) == (hour.is_work and output > 0)
+        seen.add(output)
+    assert seen == {0, 8, 9, 10}
+    for fixed in (8, 0):
+        raw["product"].update(daily_min=fixed, daily_max=fixed)
+        sim = gen.simulate(_load(raw, tmp_path))
+        assert any(hour.is_work for hour in sim.hours)
+        for hour, kw in zip(sim.hours, sim.units["press#1"], strict=True):
+            assert (kw > 0) == (hour.is_work and fixed > 0)
+
+
+@pytest.mark.parametrize("own_shift", [False, True])
+def test_minimum_positive_output_follows_its_area(tmp_path: Path, own_shift: bool) -> None:
+    # ac: fix-demo-positive-output#AC-2
+    raw = _output_case(areas=True)
+    if own_shift:
+        raw["circuits"][1]["shifts"] = {"title": "06:00–14:00, вт–сб", "start_hour": 6, "end_hour": 14,
+                                         "weekdays": [1, 2, 3, 4, 5]}
+        raw["circuits"][1].update(daily_min=3, daily_max=5)
+    sim = gen.simulate(_load(raw, tmp_path))
+    assert 8 in sim.outputs["forming"].values()
+    assert min(q for q in sim.outputs["finishing"].values() if q > 0) == (3 if own_shift else 4)
+    for area, unit in (("forming", "press#1"), ("finishing", "mill#1")):
+        for hour, kw in zip(sim.area_hours[area], sim.units[unit], strict=True):
+            assert (kw > 0) == (hour.is_work and sim.outputs[area][hour.ts.date()] > 0)
+    if own_shift:
+        assert any(a.is_work != b.is_work for a, b in zip(sim.area_hours["forming"], sim.area_hours["finishing"]))
+    else:
+        assert all(h.is_work == a.is_work for h, a in zip(sim.hours, sim.area_hours["finishing"]))
+        assert sim.outputs["finishing"][ANOMALY_DAY] == round(sim.production[ANOMALY_DAY] / 2)
+
+
+def _meter_rows(out: Path, device: str) -> list[tuple[datetime, float, float]]:
+    path = out / "telemetry" / "показания_приборов_учёта.csv"
+    with path.open(encoding="utf-8", newline="") as fh:
+        rows = csv.reader(fh, delimiter=";")
+        next(rows)
+        return [(datetime.strptime(ts, "%d.%m.%Y %H:%M"), _meter_number(kw), _meter_number(kwh))
+                for name, ts, kw, kwh in rows if name == device]
+
+
+def _meter_number(value: str) -> float:
+    return float("".join(value.split()).replace(",", "."))
+
+
+@pytest.mark.parametrize("area", [None, "forming"])
+def test_output_without_consumption_is_only_in_declared_scope(tmp_path: Path, area: str | None) -> None:
+    # ac: fix-demo-positive-output#AC-3
+    raw = _output_case(areas=area is not None)
+    clean_spec = _load(raw, tmp_path)
+    special_spec = _load(_declare_output_anomaly(raw, circuit=area), tmp_path)
+    clean, special = gen.simulate(clean_spec), gen.simulate(special_spec)
+    assert special.baseline == clean.baseline
+    assert special.production == clean.production and special.outputs == clean.outputs
+    if area:
+        assert special.units["mill#1"] == clean.units["mill#1"]
+    clean_dir, special_dir = tmp_path / "clean", tmp_path / "special"
+    gen.build(clean_spec, clean_dir)
+    result = gen.build(special_spec, special_dir)
+    clean_rows = _meter_rows(clean_dir, "m230-press-1")
+    special_rows = _meter_rows(special_dir, "m230-press-1")
+    daily = defaultdict(float)
+    for (ts, clean_kw, _), (special_ts, special_kw, _) in zip(clean_rows, special_rows, strict=True):
+        assert ts == special_ts
+        assert special_kw == (0 if ts.date() == ANOMALY_DAY else clean_kw)
+        daily[ts.date()] += special_kw
+    assert any(kw > 0 for ts, kw, _ in clean_rows if ts.date() == ANOMALY_DAY)
+    output = special.outputs[area] if area else special.production
+    stopped = [daily[day] for day in daily if not output[day]]
+    assert len(stopped) >= 3
+    mean_stopped = sum(stopped) / len(stopped)
+    assert {day for day in daily if output[day] > 0 and daily[day] <= mean_stopped} == {ANOMALY_DAY}
+    assert 1 / len(daily) <= 0.2 and len(daily) - 1 >= 7
+    answers = (special_dir / "ЧТО ЗАЛОЖЕНО.md").read_text()
+    assert answers.count("output_without_consumption") == 1
+    assert f"07.01.2030 · {'Формование' if area else 'Учебный цех'}: выпуск {output[ANOMALY_DAY]:g} т" in answers
+    assert "Учебный пресс №1" in answers
+    assert "output_without_consumption" not in (clean_dir / "ЧТО ЗАЛОЖЕНО.md").read_text()
+    with zipfile.ZipFile(result["upload_zip"]) as archive:
+        assert not any("ЧТО ЗАЛОЖЕНО" in name for name in archive.namelist())
+
+
+def test_output_without_consumption_validation_and_export(tmp_path: Path) -> None:
+    # ac: fix-demo-positive-output#AC-4
+    raw = _output_case()
+    assert _load(raw, tmp_path).output_anomaly is None
+    for invalid, message in [
+        ({"dates": ["2030-02-01"]}, "окно телеметрии"),
+        ({"dates": ["20300107"]}, "локальные даты"),
+        ({"circuit": "missing"}, "поле circuit"),
+        ({"equipment": "missing"}, "process с прибором"),
+        ({"unit": 2}, "номер"),
+    ]:
+        case = _declare_output_anomaly(raw)
+        case["anomalies"][0].update(invalid)
+        with pytest.raises(gen.SpecError, match=message):
+            _load(case, tmp_path)
+    case = _declare_output_anomaly(_output_case(areas=True), circuit="finishing")
+    with pytest.raises(gen.SpecError, match="circuit участка"):
+        _load(case, tmp_path)
+    case = _declare_output_anomaly(raw)
+    case["anomalies"][0]["dates"] = ["2030-01-06"]
+    with pytest.raises(gen.SpecError, match="положительный выпуск"):
+        gen.simulate(_load(case, tmp_path))
+    case["anomalies"][0]["dates"] = [f"2030-01-{day:02}" for day in (1, 2, 3, 4, 7, 8, 9)]
+    with pytest.raises(gen.SpecError, match="REQ-85"):
+        gen.simulate(_load(case, tmp_path))
+
+    spec = _load(_declare_output_anomaly(raw), tmp_path)
+    sim = gen.simulate(spec)
+    out = tmp_path / "pack"
+    summary = gen.build(spec, out)
+    expected = gen.input_power(sim)
+    meter = _meter_rows(out, "ee-vvod-1")
+    for ((_, _, previous), (_, kw, current)), power in zip(pairwise(meter), expected[1:], strict=True):
+        assert kw == pytest.approx(power, abs=0.0051)
+        assert current - previous == pytest.approx(power, abs=0.10001)
+    assert summary["bills"][0]["kwh"] == pytest.approx(sum(expected), abs=0.5000001)
+
+
+def test_packaged_generator_replays_synthetic_cases(tmp_path: Path) -> None:
+    # ac: fix-demo-positive-output#AC-5
+    candidate = tmp_path / "candidate"
+    plugin = SKILL.parents[1]
+    repo = plugin.parents[1]
+    shutil.copytree(plugin, candidate / "plugins" / plugin.name, ignore=shutil.ignore_patterns("__pycache__"))
+    (candidate / "scripts").mkdir()
+    shutil.copy2(repo / "scripts" / "build-zip.sh", candidate / "scripts")
+    subprocess.run(["bash", str(candidate / "scripts" / "build-zip.sh")], check=True, capture_output=True)
+    plugin_zip = next((candidate / "dist").glob("polimetrika-demo-*.zip"))
+    unpacked = tmp_path / "unpacked"
+    with zipfile.ZipFile(plugin_zip) as archive:
+        archive.extractall(unpacked)
+    script = unpacked / "skills" / SKILL.name / "scripts" / "generate.py"
+
+    raw = _output_case()
+    for name, case in (("clean", raw), ("special", _declare_output_anomaly(raw))):
+        spec_path = tmp_path / f"{name}.json"
+        spec_path.write_text(json.dumps(case), encoding="utf-8")
+        outputs = [tmp_path / f"{name}-{i}" for i in range(2)]
+        for out in outputs:
+            subprocess.run([sys.executable, str(script), str(spec_path), "--out", str(out)],
+                           check=True, capture_output=True)
+        first, second = outputs
+        assert _meter_rows(first, "m230-press-1") == _meter_rows(second, "m230-press-1")
+        assert (first / "ЧТО ЗАЛОЖЕНО.md").read_bytes() == (second / "ЧТО ЗАЛОЖЕНО.md").read_bytes()
+        answers = (first / "ЧТО ЗАЛОЖЕНО.md").read_text()
+        assert ("output_without_consumption" in answers) == (name == "special")

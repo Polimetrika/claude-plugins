@@ -44,6 +44,7 @@ MONTHS = [
     "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
 ]
 PROFILES = {"process", "shift_system", "constant", "cooling", "heating", "ventilation", "lighting"}
+OUTPUT_WITHOUT_CONSUMPTION = "output_without_consumption"
 ANOMALIES = {"off_shift", "unit_overconsumption", "no_night_setback", "drift"}
 #: Аномалии покупных ресурсов: у них вместо `equipment` поле `resource`.
 RESOURCE_ANOMALIES = {"water_leak": {"water"}, "heating_no_setback": {"gas", "heat"}}
@@ -73,6 +74,18 @@ class Equipment:
     in_inventory: bool
 
 
+@dataclass(frozen=True)
+class OutputAnomaly:
+    equipment: Equipment
+    unit: int
+    dates: frozenset[date]
+    area: Area | None
+
+    @property
+    def series_key(self) -> str:
+        return f"{self.equipment.key}#{self.unit}"
+
+
 @dataclass
 class Spec:
     raw: dict[str, Any]
@@ -93,6 +106,7 @@ class Spec:
     resources: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: Участки со своим выпуском и графиком — только при двух контурах и больше (`areas_of`).
     areas: list[Area] = field(default_factory=list)
+    output_anomaly: OutputAnomaly | None = None
 
 
 @dataclass(frozen=True)
@@ -240,13 +254,15 @@ def load_spec(path: Path) -> Spec:
     anomalies = raw.get("anomalies") or []
     for i, anomaly in enumerate(anomalies):
         kind = anomaly.get("type")
+        if kind == OUTPUT_WITHOUT_CONSUMPTION:
+            continue
         if kind in RESOURCE_ANOMALIES:
             if anomaly.get("resource") not in RESOURCE_ANOMALIES[kind] & resources.keys():
                 raise SpecError(f"anomalies[{i}].resource: у «{kind}» ресурс из {sorted(RESOURCE_ANOMALIES[kind])}, "
                                 "описанный в `resources`")
             continue
         if kind not in ANOMALIES:
-            raise SpecError(f"anomalies[{i}].type: одно из {sorted(ANOMALIES | RESOURCE_ANOMALIES.keys())}")
+            raise SpecError(f"anomalies[{i}].type: одно из {sorted(ANOMALIES | RESOURCE_ANOMALIES.keys() | {OUTPUT_WITHOUT_CONSUMPTION})}")
         if anomaly.get("equipment") not in keys:
             raise SpecError(f"anomalies[{i}].equipment: нет оборудования «{anomaly.get('equipment')}»")
     links = _links(raw.get("links"), equipment, circuits)
@@ -270,7 +286,50 @@ def load_spec(path: Path) -> Spec:
         resources=resources,
     )
     spec.areas = areas_of(spec)
+    spec.output_anomaly = _output_anomaly(spec)
     return spec
+
+
+def _output_anomaly(spec: Spec) -> OutputAnomaly | None:
+    kind = OUTPUT_WITHOUT_CONSUMPTION
+    entries = [entry for entry in spec.anomalies if entry["type"] == kind]
+    if not entries:
+        return None
+    if len(entries) != 1:
+        raise SpecError(f"{kind}: укажите одну запись со списком дат")
+    entry = entries[0]
+    equipment = next((e for e in spec.equipment if e.key == entry.get("equipment")), None)
+    if equipment is None or equipment.profile != "process" or not equipment.metered:
+        raise SpecError(f"{kind}: equipment должен указывать на оборудование process с прибором")
+    unit = entry.get("unit", 1)
+    if type(unit) is not int or not 1 <= unit <= equipment.count:
+        raise SpecError(f"{kind}: unit должен быть номером существующей единицы оборудования")
+
+    circuit = entry.get("circuit")
+    area = next((area for area in spec.areas if area.key == circuit), None)
+    if spec.areas and (area is None or circuit != equipment.circuit):
+        raise SpecError(f"{kind}: укажите circuit участка выбранного оборудования")
+    if not spec.areas and circuit is not None:
+        raise SpecError(f"{kind}: для выпуска объекта поле circuit не задаётся")
+    if any(a["type"] in ANOMALIES and a.get("equipment") == equipment.key for a in spec.anomalies):
+        raise SpecError(f"{kind}: выберите оборудование без других заложенных аномалий")
+    return OutputAnomaly(equipment, unit, _output_anomaly_dates(spec, entry.get("dates")), area)
+
+
+def _output_anomaly_dates(spec: Spec, values: Any) -> frozenset[date]:
+    kind = OUTPUT_WITHOUT_CONSUMPTION
+    if not isinstance(values, list) or not values:
+        raise SpecError(f"{kind}: dates должен содержать локальные даты ГГГГ-ММ-ДД")
+    try:
+        dates = frozenset(date.fromisoformat(value) for value in values)
+    except (TypeError, ValueError) as exc:
+        raise SpecError(f"{kind}: dates должен содержать локальные даты ГГГГ-ММ-ДД") from exc
+    if {value.isoformat() for value in dates} != set(values) or len(dates) != len(values):
+        raise SpecError(f"{kind}: dates должен содержать уникальные локальные даты ГГГГ-ММ-ДД")
+    first = spec.end - timedelta(days=spec.telemetry_days - 1)
+    if first < _start(spec) or not all(first <= value <= spec.end for value in dates):
+        raise SpecError(f"{kind}: даты и полное окно телеметрии должны входить в период пакета")
+    return dates
 
 
 def _circuits(raw: Any) -> list[dict[str, Any]]:
@@ -527,6 +586,7 @@ class Hour:
     is_work: bool
     t_out: float
     day_factor: float
+    has_output: bool
 
 
 @dataclass
@@ -585,7 +645,9 @@ def _unit_fraction(e: Equipment, hour: Hour, rng: random.Random) -> float:
     """Доля номинала единицы оборудования в этот час по профилю, без аномалий."""
     t = hour.t_out
     if e.profile == "process":
-        value = e.load * (0.55 + 0.45 * hour.day_factor) if hour.is_work and hour.day_factor > 0 else e.idle
+        value = e.idle
+        if hour.is_work and hour.has_output:
+            value = e.load * (0.55 + 0.45 * max(0.0, hour.day_factor))
     elif e.profile == "shift_system":
         value = e.load * (0.7 + 0.3 * hour.day_factor) if hour.is_work else e.idle
     elif e.profile == "constant":
@@ -618,8 +680,9 @@ def simulate(spec: Spec) -> Simulation:
     ts = datetime(start.year, start.month, start.day)
     stop = datetime(spec.end.year, spec.end.month, spec.end.day) + timedelta(days=1)
     while ts < stop:
-        factor = _day_factor(production[ts.date()], lo, hi)
-        hours.append(Hour(ts, _is_work_hour(spec, ts, workdays), _outdoor(spec, ts, rng), factor))
+        output = production[ts.date()]
+        hours.append(Hour(ts, _is_work_hour(spec, ts, workdays), _outdoor(spec, ts, rng),
+                          _day_factor(output, lo, hi), output > 0))
         ts += timedelta(hours=1)
     # Участки — своими генераторами случайных чисел: общий ряд чисел, а с ним улица и общие системы, не сдвигается.
     outputs = area_outputs(spec, production)
@@ -656,13 +719,52 @@ def simulate(spec: Spec) -> Simulation:
             units[f"{e.key}#{n}"] = series
             baseline[f"{e.key}#{n}"] = clean
 
+    anomaly = spec.output_anomaly
+    if anomaly:
+        key = anomaly.series_key
+        units[key] = [0.0 if hour.ts.date() in anomaly.dates else kw
+                      for hour, kw in zip(hours, units[key], strict=True)]
+
     rated_total = sum(e.rated_kw * e.count for e in spec.equipment)
     base = float(spec.raw.get("other_load_kw", max(2.0, rated_total * 0.03)))
     other = []
     for i, hour in enumerate(hours):
         total = sum(series[i] for series in units.values())
         other.append(round(base * (1 + rng.gauss(0, 0.1)) + total * 0.02, 3))  # база + потери в сети
-    return Simulation(hours, units, other, production, baseline, outputs=outputs, area_hours=by_area)
+    sim = Simulation(hours, units, other, production, baseline, outputs=outputs, area_hours=by_area)
+    if anomaly:
+        _check_output_anomaly(spec, sim, anomaly)
+    return sim
+
+
+def _check_output_anomaly(spec: Spec, sim: Simulation, anomaly: OutputAnomaly) -> None:
+    """Сверить с REQ-85 по суточным суммам часовой мощности из окна выгрузки."""
+    kind = OUTPUT_WITHOUT_CONSUMPTION
+    output = sim.outputs[anomaly.area.key] if anomaly.area else sim.production
+    key = anomaly.series_key
+    first = len(sim.hours) - 24 * spec.telemetry_days
+    daily: dict[date, int] = {}
+    visible_before: set[date] = set()
+    for i in range(first, len(sim.hours)):
+        day = sim.hours[i].ts.date()
+        # Сотые доли кВт сохраняют точность поля мощности в CSV при сложении.
+        daily[day] = daily.get(day, 0) + round(100 * round(sim.units[key][i], 2))
+        if round(sim.baseline[key][i], 2) > 0:
+            visible_before.add(day)
+    if any(output[day] <= 0 or day not in visible_before for day in anomaly.dates):
+        raise SpecError(f"{kind}: на выбранные даты нужны положительный выпуск и видимый расход до снижения")
+
+    stopped = [kwh for day, kwh in daily.items() if output[day] <= 0]
+    producing = [kwh for day, kwh in daily.items() if output[day] > 0]
+    if len(stopped) < 3:
+        raise SpecError(f"{kind}: в окне телеметрии нужно хотя бы трое суток без выпуска")
+    stopped_total, producing_total = sum(stopped), sum(producing)
+    low_days = {day for day, kwh in daily.items()
+                if output[day] > 0 and kwh * len(stopped) <= stopped_total}
+    high_count = sum(kwh * len(producing) >= producing_total for kwh in stopped)
+    excluded = len(low_days) + high_count
+    if low_days != anomaly.dates or excluded * 5 > len(daily) or len(daily) - excluded < 7:
+        raise SpecError(f"{kind}: выбранные даты должны совпасть с сутками выпуска без расхода по REQ-85")
 
 
 def _day_factor(output: float, low: float, high: float) -> float:
@@ -692,7 +794,7 @@ def area_hours(area: Area, hours: list[Hour], output: dict[date, float]) -> list
     """Часы участка: работа — по его графику, загрузка — по его выпуску; улица общая."""
     workdays = set(area.shifts["weekdays"])
     return [Hour(h.ts, _in_shift(area.shifts, h.ts, workdays), h.t_out,
-                 _day_factor(output[h.ts.date()], area.low, area.high)) for h in hours]
+                 _day_factor(output[h.ts.date()], area.low, area.high), output[h.ts.date()] > 0) for h in hours]
 
 
 # --- Итоги по месяцам -----------------------------------------------------------------------------
@@ -1504,7 +1606,7 @@ def write_call_transcript(spec: Spec, path: Path) -> None:
         lines += [("Технолог", link_line(link, by_key, spec.product, spec.areas)) for link in spec.links]
         lines.append(("Энергетик", "Понял, так и свяжем в модели."))
     for anomaly in spec.anomalies:
-        if "resource" in anomaly:
+        if "resource" in anomaly or anomaly["type"] == OUTPUT_WITHOUT_CONSUMPTION:
             continue
         e = by_key[anomaly["equipment"]]
         template = anomaly.get("hint") or _ANOMALY_LINES[anomaly["type"]]
@@ -1874,6 +1976,21 @@ def area_answers(spec: Spec, sim: Simulation) -> list[str]:
     return lines
 
 
+def output_anomaly_answers(spec: Spec, sim: Simulation) -> list[str]:
+    anomaly = spec.output_anomaly
+    if anomaly is None:
+        return []
+    area = anomaly.area
+    scope, unit, output = (area.title, area.unit, sim.outputs[area.key]) if area else (
+        spec.obj["name"], spec.product["unit"], sim.production)
+    signal = f"{anomaly.equipment.name} №{anomaly.unit}"
+    return ["", "## Намеренная проверка детектора", "", *[
+        f"- `{OUTPUT_WITHOUT_CONSUMPTION}` · {day:%d.%m.%Y} · {scope}: "
+        f"выпуск {_fmt(output[day])} {unit}. Мощность и приращение счётчика «{signal}» обнулены."
+        for day in sorted(anomaly.dates)
+    ]]
+
+
 def write_answers(spec: Spec, sim: Simulation, bills_: list[Bill], path: Path,
                   series: dict[str, ResourceSeries] | None = None,
                   rbills: dict[str, list[ResourceBill]] | None = None) -> list[dict[str, Any]]:
@@ -1882,7 +1999,7 @@ def write_answers(spec: Spec, sim: Simulation, bills_: list[Bill], path: Path,
     hours = len(sim.hours)
     findings = []
     for anomaly in spec.anomalies:
-        if "resource" in anomaly:
+        if "resource" in anomaly or anomaly["type"] == OUTPUT_WITHOUT_CONSUMPTION:
             continue
         e = by_key[anomaly["equipment"]]
         title = anomaly.get("title") or {
@@ -1921,6 +2038,7 @@ def write_answers(spec: Spec, sim: Simulation, bills_: list[Bill], path: Path,
                   *[f"| {_link_end(link, by_key, spec.areas)} | {by_key[link.target].name} "
                     f"| {LINK_KIND_TITLES[link.kind]} "
                     f"| {_method_title(link)} |" for link in spec.links]]
+    lines += output_anomaly_answers(spec, sim)
     lines += area_answers(spec, sim)
     lines += input_answers(spec, sim)
     resource_lines, resource_findings = resource_answers(spec, sim, series or {}, rbills or {})
@@ -2056,12 +2174,12 @@ def input_summary(spec: Spec, sim: Simulation) -> dict[str, Any]:
 
 
 def build(spec: Spec, out: Path) -> dict[str, Any]:
+    sim = simulate(spec)
     if out.exists():
         shutil.rmtree(out)
     upload = out / "upload"
     bills_dir = upload / "счета"
     bills_dir.mkdir(parents=True)
-    sim = simulate(spec)
     bills_ = bills(spec, sim)
     files: list[Path] = []
 
@@ -2133,10 +2251,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         spec = load_spec(args.spec)
+        summary = build(spec, args.out)
     except (SpecError, KeyError, ValueError) as exc:
         print(f"Ошибка спецификации: {exc}", file=sys.stderr)
         return 2
-    summary = build(spec, args.out)
     print(json.dumps({**{k: summary[k] for k in ("object", "period", "total_kwh", "production_total",
                                                 "findings", "pdf_font", "upload_files", "upload_zip")},
                      "resources": {k: len(v["bills"]) for k, v in summary["resources"].items()}},
