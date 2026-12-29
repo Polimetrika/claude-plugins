@@ -35,7 +35,11 @@ def _module(path: Path):
     spec = importlib.util.spec_from_file_location("generate_under_test", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # dataclasses ищут модуль класса в sys.modules
-    spec.loader.exec_module(module)
+    sys.path.insert(0, str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
     return module
 
 
@@ -497,8 +501,9 @@ def test_input_series_is_metered_plus_unmetered_plus_other(zhbi_input) -> None:
         seen = sum(rows[k][1] for rows in readings.values())
         unseen = sum(sim.units[key][i] for key in hidden) + sim.other[i]
         assert kw == pytest.approx(seen + unseen, abs=0.005 * (len(readings) + 1))
-    # Показание — нарастающий итог мощности.
-    assert all(b[2] - a[2] == pytest.approx(b[1], abs=0.1) for a, b in pairwise(vvod))
+    # Два показания округлены до 0.1 кВт·ч, мощность за час — до 0.01 кВт.
+    rounding_error = 2 * 0.05 + 0.005 + 1e-9
+    assert all(b[2] - a[2] == pytest.approx(b[1], abs=rounding_error) for a, b in pairwise(vvod))
 
 
 def test_input_month_matches_bill(zhbi_input) -> None:
@@ -798,3 +803,101 @@ def test_packaged_generator_replays_synthetic_cases(tmp_path: Path) -> None:
         assert (first / "ЧТО ЗАЛОЖЕНО.md").read_bytes() == (second / "ЧТО ЗАЛОЖЕНО.md").read_bytes()
         answers = (first / "ЧТО ЗАЛОЖЕНО.md").read_text()
         assert ("output_without_consumption" in answers) == (name == "special")
+
+
+@pytest.fixture(scope="module")
+def boiler_pack(tmp_path_factory):
+    out = tmp_path_factory.mktemp("boiler") / "pack"
+    spec = gen.load_spec(SKILL / "examples" / "gas-boiler.json")
+    return out, gen.build(spec, out)
+
+
+def test_gas_boiler_pack_balance(boiler_pack):
+    # ac: demo-gas-boiler-pack#AC-1
+    out, summary = boiler_pack
+    boiler = summary["boiler"]
+    assert len(summary["bills"]) == len(summary["resources"]["gas"]["bills"]) == 12
+    assert {row["regime"] for row in boiler["days"]} == {"heating", "summer"}
+    assert sum(row["sold_heat_gcal"] for row in boiler["days"]) == pytest.approx(boiler["sold_heat_gcal"])
+    assert boiler["sold_heat_gcal"] + boiler["network_loss_gcal"] == pytest.approx(boiler["heat_out_gcal"])
+    assert sum(row["volume"] for row in summary["resources"]["gas"]["bills"]) == pytest.approx(
+        boiler["gas_total_m3"], abs=6
+    )
+    spec = gen.load_spec(SKILL / "examples" / "gas-boiler.json")
+    head, header, _, footer = gen.resource_bill_lines(spec, gen.ResourceBill("gas", 2026, 11, 10000, 8000, .22), 1)
+    assert any("ккал/м³" in line for line in head)
+    assert any("с НДС" in column for column in header) and "НДС 22 %" in footer
+    assert "Вымышленная" in "\n".join(
+        paragraph.text for paragraph in docx.Document(out / "upload" / "01_Описание_объекта.docx").paragraphs
+    )
+
+
+def test_gas_boiler_archive_columns(boiler_pack):
+    # ac: demo-gas-boiler-pack#AC-2
+    out, summary = boiler_pack
+    assert (out / "upload" / "08_Суточный_архив_корректора_газа.pdf").read_bytes().startswith(b"%PDF")
+    abnormal = [item for item in summary["boiler"]["archive_days"] if item["gas_abnormal_m3"]]
+    assert len(abnormal) == 1 and abnormal[0]["gas_standard_m3"] == 0
+    if shutil.which("pdftotext"):
+        found = subprocess.check_output([
+            "pdftotext", "-layout", str(out / "upload" / "08_Суточный_архив_корректора_газа.pdf"), "-"
+        ], text=True)
+        assert "Витог Vсу Vнс2" in found
+        assert re.search(r"11:00\* \d+\.\d{3} 0\.000 \d+\.\d{3}", found)
+
+
+def test_gas_boiler_partial_channels(boiler_pack, tmp_path):
+    # ac: demo-gas-boiler-pack#AC-3
+    out, summary = boiler_pack
+    with (out / "qa" / "Почасовые_измерения.csv").open(encoding="utf-8-sig") as stream:
+        rows = list(csv.DictReader(stream, delimiter=";"))
+    [missing] = summary["boiler"]["missing_by_consumer"].values()
+    [day] = missing
+    same_day = [row for row in rows if row["Время"].startswith(day)]
+    assert len(same_day) == 24
+    assert all(row["Тепло дома 1, Гкал"] and not row["Тепло дома 2, Гкал"] for row in same_day)
+    assert len([row for row in rows if not row["Тепло дома 2, Гкал"]]) == 24
+    assert len([row for row in rows if not row["Vсу, м³"] and float(row["Vнс, м³"]) > 0]) == 24
+    bad = json.loads((SKILL / "examples" / "gas-boiler.json").read_text())
+    bad["boiler"]["network_loss"] = 1
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text(json.dumps(bad))
+    with pytest.raises(ValueError, match=r"boiler\.network_loss"):
+        gen.load_spec(bad_file)
+
+
+def test_gas_boiler_normalized_totals(boiler_pack):
+    # ac: demo-gas-boiler-pack#AC-4
+    out, summary = boiler_pack
+    data = json.loads((out / "qa" / "archive-input.json").read_text())
+    gas = [row for row in data["year"]["readings"] if row["channel"] == data["year"]["meter"]]
+    assert sum(row["value"] or 0 for row in gas) == pytest.approx(summary["boiler"]["gas_standard_m3"])
+    assert len([row for row in gas if row.get("reason") == "gas_abnormal"]) == 24
+    with zipfile.ZipFile(summary["upload_zip"]) as upload:
+        assert all("archive-input" not in name and not name.startswith("qa/") for name in upload.namelist())
+
+
+def test_packaged_boiler_profile(boiler_pack, tmp_path):
+    # ac: demo-gas-boiler-pack#AC-5
+    root = SKILL.parents[3]
+    package_root = tmp_path / "source"
+    package_root.mkdir()
+    shutil.copytree(root / "plugins", package_root / "plugins")
+    shutil.copytree(root / "scripts", package_root / "scripts")
+    subprocess.run(["bash", str(package_root / "scripts" / "build-zip.sh")], check=True)
+    [package] = (package_root / "dist").glob("generate-project-pack-*.zip")
+    extracted = tmp_path / "extracted"
+    with zipfile.ZipFile(package) as archive:
+        archive.extractall(extracted)
+    skill = extracted / "generate-project-pack"
+    for example in ("gas-boiler", "coffee-roastery", "asphalt-plant"):
+        out = tmp_path / example
+        subprocess.run(
+            [sys.executable, str(skill / "scripts" / "generate.py"), str(skill / "examples" / (example + ".json")),
+             "--out", str(out)], check=True, capture_output=True,
+        )
+        replay = json.loads((out / "summary.json").read_text())
+        assert len(replay["bills"]) == 12
+        if example == "gas-boiler":
+            assert replay["boiler"] == boiler_pack[1]["boiler"]
+            assert replay["upload_files"] == boiler_pack[1]["upload_files"]
