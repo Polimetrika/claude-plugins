@@ -14,6 +14,17 @@
 Данные согласованы между собой (одна почасовая модель объекта) и содержат заложенные потери — ответы
 в `ЧТО ЗАЛОЖЕНО.md` пакета.
 
+### Газовая котельная
+
+```bash
+python plugins/polimetrika-demo/skills/generate-project-pack/scripts/generate.py \
+  plugins/polimetrika-demo/skills/generate-project-pack/examples/gas-boiler.json --out /tmp/boiler-pack
+```
+
+Внутри — год синтетических счетов, отпуск и продажа тепла, оба сезонных режима, PDF архива газа
+с Vсу и объёмом НС, а также нормализованный вход К‑00 в отдельной папке `qa/`. Для PDF нужны ReportLab
+и шрифт с кириллицей. Порядок загрузки и сверки находится в самом пакете.
+
 ### Установка
 
 **claude.ai и Claude Desktop:** скачайте `polimetrika-demo-<версия>.zip` из

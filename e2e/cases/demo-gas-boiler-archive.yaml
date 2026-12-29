@@ -1,0 +1,30 @@
+id: demo-gas-boiler-archive
+title: Суточный архив из пакета вымышленной газовой котельной
+group: documents
+depth: core
+envs: [prod]
+runner: chrome
+account: owner
+side_effects: creates
+timeout: 15m
+touches:
+  - repo: polimetrika-claude-plugins
+    paths: ["plugins/polimetrika-demo/skills/generate-project-pack/**"]
+covers: [REQ-64, demo-gas-boiler-pack#AC-6]
+draft: false
+data:
+  note: >-
+    Собрать пакет из examples/gas-boiler.json. В summary.json взять boiler.archive_days.
+    Использовать PDF 08_Суточный_архив_корректора_газа.pdf из upload.
+path: /projects
+steps:
+  - Создать отдельный синтетический проект в песочнице.
+  - Загрузить PDF с типом «Архив прибора учёта газа» и дождаться распознавания.
+  - Спросить расход газа за сутки с НС и соседние сутки. Проверить карточку перед подтверждением.
+  - Подтвердить карточку и повторить запрос.
+expect:
+  - В карточке учтённый объём и объём НС показаны отдельно.
+  - После решения суточный ряд содержит Vсу из archive_days и признак НС за нужную дату.
+  - Повторный запрос берёт сохранённые данные без новой карточки.
+cleanup: Удалить только синтетический проект, созданный для этого прогона.
+automated: null

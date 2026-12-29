@@ -39,6 +39,11 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from . import boiler_demo
+else:
+    import boiler_demo
+
 MONTHS = [
     "январь", "февраль", "март", "апрель", "май", "июнь",
     "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
@@ -106,6 +111,7 @@ class Spec:
     resources: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: Участки со своим выпуском и графиком — только при двух контурах и больше (`areas_of`).
     areas: list[Area] = field(default_factory=list)
+    boiler: boiler_demo.BoilerProfile | None = None
     output_anomaly: OutputAnomaly | None = None
 
 
@@ -217,8 +223,10 @@ def load_spec(path: Path) -> Spec:
     product = _req(raw, "product", "spec")
     for key in ("title", "unit", "daily_min", "daily_max"):
         _req(product, key, "product")
-    if product["unit"] not in ("кг", "т", "шт"):
-        raise SpecError("product.unit: только «кг», «т» или «шт»")
+    boiler = boiler_demo.BoilerProfile.parse(raw["boiler"], obj["timezone"]) if "boiler" in raw else None
+    units = ("Гкал",) if boiler else ("кг", "т", "шт")
+    if product["unit"] not in units:
+        raise SpecError(f"product.unit: допустимые единицы — {', '.join(units)}")
     circuits = _circuits(raw.get("circuits") or [])
     circuit_keys = {c["key"] for c in circuits}
     equipment: list[Equipment] = []
@@ -249,7 +257,7 @@ def load_spec(path: Path) -> Spec:
     keys = [e.key for e in equipment]
     if len(keys) != len(set(keys)):
         raise SpecError("equipment: ключи должны быть уникальны")
-    resources = _resources(raw.get("resources"))
+    resources = _resources(raw.get("resources"), boiler=boiler is not None)
     _resource_circuits(resources, circuit_keys)
     anomalies = raw.get("anomalies") or []
     for i, anomaly in enumerate(anomalies):
@@ -284,10 +292,22 @@ def load_spec(path: Path) -> Spec:
         call_notes=list(raw.get("call_notes") or []),
         links=links,
         resources=resources,
+        boiler=boiler,
     )
+    if boiler:
+        _validate_boiler(spec)
     spec.areas = areas_of(spec)
     spec.output_anomaly = _output_anomaly(spec)
     return spec
+
+
+def _validate_boiler(spec: Spec) -> None:
+    if "gas" not in spec.resources or "heat" in spec.resources:
+        raise SpecError("boiler: задайте покупной газ в resources.gas; отпуск тепла строится профилем")
+    if spec.bill_months != 12 or spec.end.day != calendar.monthrange(spec.end.year, spec.end.month)[1]:
+        raise SpecError("boiler: требуется 12 расчётных месяцев, period.end — последний день месяца")
+    if spec.circuits:
+        raise SpecError("boiler: два тепловых потребителя задаются в boiler.consumers")
 
 
 def _output_anomaly(spec: Spec) -> OutputAnomaly | None:
@@ -420,7 +440,7 @@ def _supply_meter(supply: dict[str, Any]) -> None:
                         "как архив корректора газа; например «Меркурий 234»")
 
 
-def _resources(raw: Any) -> dict[str, dict[str, Any]]:
+def _resources(raw: Any, *, boiler: bool = False) -> dict[str, dict[str, Any]]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -431,7 +451,7 @@ def _resources(raw: Any) -> dict[str, dict[str, Any]]:
         for name in _RESOURCE_FIELDS[key]:
             _req(item, name, f"resources.{key}")
     gas = raw.get("gas")
-    if gas and not (gas.get("process_m3_per_unit") or gas.get("heating_peak_m3_h")):
+    if gas and not boiler and not (gas.get("process_m3_per_unit") or gas.get("heating_peak_m3_h")):
         raise SpecError("resources.gas: нужен расход на выпуск (process_m3_per_unit) или котельная (heating_peak_m3_h)")
     if gas and gas.get("heating_peak_m3_h") and "heat" in raw:
         raise SpecError("resources: отопление либо своей котельной на газе (gas.heating_peak_m3_h), "
@@ -1318,6 +1338,8 @@ def resource_bill_lines(
                 f"Счёт № {number}/Г от {_issued(bill.year, bill.month, 5):%d.%m.%Y}",
                 f"Расчётный период: {_period(bill.year, bill.month)}",
                 f"Договор поставки газа № {r['contract_number']}", f"Покупатель: {buyer}"]
+        if spec.boiler:
+            head.append(f"Низшая теплота сгорания газа: {_fmt(spec.boiler.calorific_kcal_m3, 2)} ккал/м³")
         header = ["Наименование", "Объём газа, тыс. м³", "Тариф без НДС, руб./тыс. м³", "Сумма без НДС, руб.",
                   "Сумма с НДС, руб."]
         rows = [["Газ природный", _fmt(bill.volume / 1000, 3), _fmt(bill.tariff, 2), _fmt(bill.net, 2),
@@ -1516,7 +1538,7 @@ def resource_call_lines(spec: Spec) -> list[tuple[str, str]]:
     r = spec.resources
     if "gas" in r:
         uses = [u for u, on in (("на горелки, на технологию", r["gas"].get("process_m3_per_unit")),
-                                ("на котельную, на отопление", r["gas"].get("heating_peak_m3_h"))) if on]
+                                ("на котельную, на отопление", spec.boiler or r["gas"].get("heating_peak_m3_h"))) if on]
         lines.append(("Технолог", f"Газ берём у {r['gas']['supplier']}, идёт {' и '.join(uses)}."))
     if "heat" in r:
         lines.append(("Технолог", f"Отопление от городской сети, {r['heat']['supplier']}, тепло приходит в ИТП."))
@@ -1679,7 +1701,7 @@ def write_resource_telemetry(spec: Spec, sim: Simulation, series: dict[str, Reso
     с начала года счетов: он растёт и на часах до окна выгрузки, поэтому файл начинается не с нуля."""
     folder.mkdir(parents=True, exist_ok=True)
     first = len(sim.hours) - 24 * spec.telemetry_days
-    meters = resource_meters(spec)
+    meters = [meter for meter in resource_meters(spec) if meter["resource"] in series]
     for meter in meters:
         hourly = series[meter["resource"]].hourly
         digits = 4 if meter["resource"] == "heat" else 3
@@ -2173,8 +2195,68 @@ def input_summary(spec: Spec, sim: Simulation) -> dict[str, Any]:
     return {"input_meter": {**vvod, **input_visibility(spec, sim)}} if vvod else {}
 
 
+def _boiler_hours(spec: Spec, sim: Simulation) -> list[boiler_demo.BoilerHour]:
+    if spec.boiler is None:
+        return []
+    hours = boiler_demo.simulate_boiler(
+        spec.boiler, spec.seed, {hour.ts: hour.t_out for hour in sim.hours}, _start(spec), spec.end,
+    )
+    sim.production = {
+        day: math.fsum(row.sold for row in rows) for day, rows in boiler_demo.group_days(hours).items()
+    }
+    return hours
+
+
+def _write_boiler_pack(
+    profile: boiler_demo.BoilerProfile, out: Path, upload: Path, hours: list[boiler_demo.BoilerHour], font: str,
+) -> tuple[list[Path], dict]:
+    heat = upload / "05_Отпуск_и_продажа_тепла.xlsx"
+    archive = upload / "08_Суточный_архив_корректора_газа.pdf"
+    boiler_demo.write_heat(heat, hours)
+    boiler_demo.write_gas_archive(archive, profile, hours, font)
+    qa = out / "qa"
+    qa.mkdir()
+    boiler_demo.write_normalized(qa / "archive-input.json", profile, hours)
+    boiler_demo.write_hourly(qa / "Почасовые_измерения.csv", hours)
+    return [heat, archive], boiler_demo.boiler_summary(profile, hours)
+
+
+def _append_boiler_notes(out: Path, profile: boiler_demo.BoilerProfile, summary: dict) -> None:
+    with (out / "ЧТО ЗАЛОЖЕНО.md").open("a", encoding="utf-8") as notes:
+        notes.write(
+            f"\n## Котельная\n\nВымышленное тепло на выходе — {_fmt(summary['heat_out_gcal'], 3)} Гкал. "
+            f"Проданное тепло — {_fmt(summary['sold_heat_gcal'], 3)} Гкал; "
+            f"потери сети — {_fmt(summary['network_loss_gcal'], 3)} Гкал. "
+            f"Газ при стандартных условиях — {_fmt(summary['gas_standard_m3'], 3)} м³; "
+            f"объём НС — {_fmt(summary['gas_abnormal_m3'], 3)} м³ отдельно.\n"
+        )
+        missing = summary["missing_by_consumer"][profile.consumers[1]]
+        if missing:
+            notes.write(f"\nПрибор «{profile.consumers[1]}» не передал измерения за {', '.join(missing)}. "
+                        "Эталонное проданное тепло включает синтетическую истину за эту дату.\n")
+
+
+BOILER_HOW_TO = """# Пакет вымышленной газовой котельной
+
+1. Создайте отдельный тестовый проект. Загрузите описание, ведомость и счета из `upload/`.
+2. Проверьте карточки узлов, ресурсов и периодов счетов. Подтвердите нужные изменения.
+3. Загрузите `08_Суточный_архив_корректора_газа.pdf` как «Архив прибора учёта газа».
+   Спросите суточный расход и проверьте, что после подтверждения доступны Vсу и отметка НС.
+4. В `05_Отпуск_и_продажа_тепла.xlsx` сравните тепло на выходе котельной и проданное потребителям.
+   Отчёт о тепле и архивы в `qa/` предназначены для сверки методик. Набор `qa/archive-input.json` читается
+   командой `python -m scripts.boiler_archive_quality` из Data Agent.
+5. Почасовую электроэнергию можно загрузить привычным способом из папки `telemetry/`.
+
+Контрольные итоги находятся в `summary.json` и «ЧТО ЗАЛОЖЕНО.md».
+"""
+
+
 def build(spec: Spec, out: Path) -> dict[str, Any]:
     sim = simulate(spec)
+    font = _pdf_font()
+    if spec.boiler and font is None:
+        raise SpecError("boiler: установите reportlab и шрифт с кириллицей для PDF архива")
+    boiler_hours = _boiler_hours(spec, sim)
     if out.exists():
         shutil.rmtree(out)
     upload = out / "upload"
@@ -2189,27 +2271,38 @@ def build(spec: Spec, out: Path) -> dict[str, Any]:
     write_contract(spec, files[-1])
     files.append(upload / "03_Ведомость_оборудования.xlsx")
     write_inventory(spec, files[-1])
-    font = _pdf_font()
     for i, bill in enumerate(bills_, start=1):
         name = f"Счёт_{bill.year}-{bill.month:02d}.pdf"
         files.append(write_bill(spec, bill, 4000 + i * 17, bills_dir / name, font))
     production = upload / PRODUCTION_LATER if spec.areas else upload
     production.mkdir(exist_ok=True)
-    files.append(production / "05_Отчёт_о_выпуске_по_месяцам.xlsx")
-    write_production_year(spec, sim, files[-1])
-    files.append(production / "06_Суточный_выпуск.xlsx")
-    write_production_daily(spec, sim, files[-1])
+    boiler_totals = None
+    if spec.boiler and font:
+        boiler_files, boiler_totals = _write_boiler_pack(spec.boiler, out, upload, boiler_hours, font)
+        files.extend(boiler_files)
+    else:
+        files.append(production / "05_Отчёт_о_выпуске_по_месяцам.xlsx")
+        write_production_year(spec, sim, files[-1])
+        files.append(production / "06_Суточный_выпуск.xlsx")
+        write_production_daily(spec, sim, files[-1])
     files.append(upload / "07_Разговор_с_технологом.docx")
     write_call_transcript(spec, files[-1])
 
     flows = simulate_resources(spec, sim)
+    if boiler_hours:
+        gas = boiler_demo.gas_calendar(boiler_hours)
+        billing = [gas[hour.ts] for hour in sim.hours]
+        flows["gas"] = ResourceSeries(billing, billing)
     rbills = resource_bills(spec, sim, flows)
     files += write_resource_bills(spec, rbills, upload, font)
 
-    meters = write_resource_telemetry(spec, sim, flows, out / "telemetry")
+    telemetry_flows = {key: flow for key, flow in flows.items() if key != "gas"} if spec.boiler else flows
+    meters = write_resource_telemetry(spec, sim, telemetry_flows, out / "telemetry")
     devices = write_telemetry(spec, sim, out / "telemetry", meters)
     findings = write_answers(spec, sim, bills_, out / "ЧТО ЗАЛОЖЕНО.md", flows, rbills)
-    (out / "КАК ЗАГРУЗИТЬ.md").write_text(how_to(spec), encoding="utf-8")
+    (out / "КАК ЗАГРУЗИТЬ.md").write_text(BOILER_HOW_TO if spec.boiler else how_to(spec), encoding="utf-8")
+    if spec.boiler and boiler_totals:
+        _append_boiler_notes(out, spec.boiler, boiler_totals)
 
     by_equipment: dict[str, float] = {}
     for key, series in sim.units.items():
@@ -2237,6 +2330,7 @@ def build(spec: Spec, out: Path) -> dict[str, Any]:
         "resource_meters": meters,
         **input_summary(spec, sim),
         "pdf_font": font is not None,
+        **({"boiler": boiler_totals} if boiler_totals else {}),
         "upload_files": [str(p.relative_to(out)) for p in files],
         "upload_zip": str(pack_upload(upload, out.with_name(f"{out.name}-upload.zip"))),
     }

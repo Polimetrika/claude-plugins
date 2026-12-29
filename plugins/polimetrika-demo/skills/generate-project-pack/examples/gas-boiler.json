@@ -1,0 +1,45 @@
+{
+  "seed": 371,
+  "object": {
+    "name": "Демонстрационная газовая котельная «Тёплый квартал»",
+    "company": "ООО «Тёплый квартал» (вымышленный пример)",
+    "address": "Самара, условная площадка «Демонстрационная», 1",
+    "area_m2": 310,
+    "timezone": "Europe/Samara",
+    "assortment": "Продажа горячей воды для отопления и ГВС двум домам",
+    "shifts": {"title": "Круглосуточно", "start_hour": 0, "end_hour": 24, "weekdays": [0, 1, 2, 3, 4, 5, 6]},
+    "description": "Вымышленная водогрейная газовая котельная. Газ измеряется на вводе, тепло — на выходе и на двух вводах потребителей. Отпуск отличается от продажи на потери тепловой сети."
+  },
+  "supply": {
+    "supplier": "АО «Демонстрационный энергосбыт»",
+    "contract_number": "ДЕМО-ГК-01",
+    "max_power_kw": 95,
+    "tariff_rub_per_kwh": 7.6,
+    "meter": "Меркурий 234",
+    "supply_points": ["ВРУ котельной"]
+  },
+  "product": {"title": "Проданное тепло", "unit": "Гкал", "daily_min": 4, "daily_max": 45},
+  "equipment": [
+    {"key": "boilers", "name": "Котёл водогрейный газовый", "model": "Демо-2", "count": 2, "rated_kw": 6, "profile": "heating", "load": 0.8, "location": "Котельный зал"},
+    {"key": "pump", "name": "Сетевой насос", "model": "Демо-СН-11", "rated_kw": 11, "profile": "constant", "load": 0.67, "location": "Насосная"},
+    {"key": "dhw", "name": "Циркуляционный насос ГВС", "model": "Демо-ЦН-4", "rated_kw": 4, "profile": "constant", "load": 0.65, "location": "Насосная"}
+  ],
+  "resources": {
+    "gas": {"supplier": "ООО «Демонстрационный газ»", "contract_number": "ДЕМО-Г-026", "tariff_rub_per_1000m3": 8250, "meter": "СГ-16МТ-160", "meter_location": "Ввод газа"}
+  },
+  "boiler": {
+    "calorific_kcal_m3": 7900,
+    "efficiency": 0.92,
+    "network_loss": 0.075,
+    "summer_gcal_h": 0.22,
+    "heating_gcal_h_per_degree": 0.043,
+    "consumers": ["Демонстрационный дом №1", "Демонстрационный дом №2"],
+    "partial": true
+  },
+  "period": {"end": "2026-11-30", "bill_months": 12, "telemetry_days": 31},
+  "climate": {"t_mean": 6.0, "t_amp": 16.5, "t_day_amp": 3.4},
+  "call_notes": [
+    "Тепло на выходе считаем отдельно от того, что продано двум домам.",
+    "Уличная температура и температура газа записываются каждый час. В сутки с меткой НС сверяем объём отдельно."
+  ]
+}

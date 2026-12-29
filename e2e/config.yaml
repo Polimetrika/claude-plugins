@@ -1,0 +1,5 @@
+product: polimetrika
+runner: chrome
+envs:
+  prod: https://app.polimetrika.ru
+sandbox_prefix: e2e-demo-boiler-
